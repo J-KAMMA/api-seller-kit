@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.6.1 (2026-11-29)
+
+- EURC as a fourth asset (`id: "eurc"`, up to 4 entries): Circle FiatToken v2 like USDC, EIP-3009, 6 decimals, domain version `"2"`. The domain name differs by network and comes from the kit's table: `"EUR Coin"` on Fuji (0x5E44db7996c682E92a960b65AC713a54AD815c6B). Its buyer signs with the domain from the quote's `extra.name`.
+
+## 0.6.0 (2026-11-29)
+
+- One price per asset (hub-direct only): `assets: [{ id: "usdc"|"jpyc"|"avax", priceAtomic }]`, 1 to 3 entries, prices as strings or bigint (a JS number is refused; 1 JPYC is 10^18 atomic units). There is no rate and no conversion between them. `asset` plus `priceAtomic` still mean one USDC entry, and `asset` may name the USDC address with `assets` on a testnet. Do not give `priceAtomic` together with `assets`.
+- The quote has one `hub-direct` entry per asset, in the order given. `extra` now carries `assetId`, `method` (`eip3009` or `native-pay`) and `decimals`; `name` and `version` for `eip3009`. AVAX has `asset` `0x0000000000000000000000000000000000000000`. The gate binding is the same `hub-gate-v1` formula, with the asset's address (zero for AVAX) in it, so a payment made for one asset is refused as any other.
+- JPYC: name its token `address` in its entry (the kit has no default address for it). EIP-3009 `transferWithAuthorization`, domain `"JPY Coin"` version `"1"`, 18 decimals, checked like USDC (`AuthorizationUsed` followed by `Transfer`; the order is still to be proven on Fuji with the real token).
+- AVAX: the buyer calls `pay(ref, validBefore)` with the price as value on the splitter (`payTo`), with `ref` = the gate-bound nonce for `r`. The gate reads `Paid(payer, ref, amount)` emitted by `payTo` itself, with `payer == from`, `ref` and `amount >= price`. A `Paid` of another contract, payer, ref or too little proves nothing. A reverted `pay` whose ref the splitter recorded elsewhere answers `payment_in_another_transaction`.
+- The header may carry `asset` (`"usdc"`, `"jpyc"`, `"avax"`); without it the payment is USDC, as for 0.5.x buyers. An asset the gate does not list is `payment_asset_unknown`. `plan: "monthly"` is USDC only; the facilitator (`exact`), `prepaid` and `monthly` stay USDC only, and a gate without USDC in `assets` refuses to start with them.
+- The addresses of USDC and EURC on Fuji, and the names and versions of the assets, come from the kit; `jpyc` needs an `address`.
+
+## 0.5.2 (2026-11-28)
+
+- hub-direct: a payment is tried for at most 3 calls; the third uses it up whatever the answer. APIs must not put anything of value in non-2xx answers.
+- hub-direct: without `plan` in the header the amount decides: exactly the monthly price buys the month, and a payment is never held to a plan its amount does not match.
+- README: the lookup cap cannot tell made-up payers from real ones; name your own RPC and rate-limit in front. Keep the clock on NTP; side effects may run twice after a store failure.
+
 ## 0.5.1 (2026-11-27)
 
 - hub-direct: the record keeps the plan, payer and transaction from the moment it is taken. Whoever finishes it, after a store failure or a crash, issues the same monthly token.

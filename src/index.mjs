@@ -12,7 +12,8 @@ import { minDeposit } from "./voucher-record.mjs";
 import { createFileStore, createMemoryStore, isAtomicStore, isProcessLocal, singleInstanceStore } from "./store.mjs";
 
 /** @typedef {{
- *   network: string, asset: string, payTo: string, seller: string, priceAtomic: string|number|bigint,
+ *   network: string, asset?: string, payTo: string, seller: string, priceAtomic?: string|number|bigint,
+ *   assets?: { id: "usdc"|"jpyc"|"avax", priceAtomic: string|bigint, address?: string, tokenName?: string, tokenVersion?: string }[],
  *   facilitatorUrl?: string, direct?: boolean, description?: string, resource?: string, mimeType?: string,
  *   maxTimeoutSeconds?: number, tokenName?: string, tokenVersion?: string,
  *   facilitatorHeaders?: Record<string,string>, fetch?: typeof fetch, allowedNetworks?: string[],
@@ -27,8 +28,17 @@ const ADDRESS = /^0x[0-9a-fA-F]{40}$/;
 const NETWORK = /^eip155:\d{1,12}$/;
 // Testnets only. Adding a mainnet needs a separate owner review (see README).
 const TESTNETS = ["eip155:43113", "eip155:84532"];
+// JPYC (JPY Coin): EIP-712 domain "JPY Coin" / "1", 18 decimals. On a testnet it is named with `address` in its assets entry.
+const FUJI_USDC = "0x5425890298aed601595a70ab815c96711a31bc65";
+const NATIVE = "0x0000000000000000000000000000000000000000";
+// EURC (Circle FiatToken v2, like USDC): 6 decimals, version "2". The domain name differs by network, so it comes from this table.
+const EURC = { "eip155:43113": ["0x5e44db7996c682e92a960b65ac713a54ad815c6b", "EUR Coin"] };
+const ASSET_IDS = ["usdc", "jpyc", "eurc", "avax"];
 // Local hardhat chain: only behind the explicit `allowLocalDevNetwork` option AND a loopback facilitator.
 const LOCAL_DEV_NETWORK = "eip155:31337";
+/** The assets the Hub market knows. Addresses of a network come from here; only testnets and local chains may name another one. */
+const KNOWN_ADDRESSES = { "eip155:43113": { usdc: FUJI_USDC, eurc: EURC["eip155:43113"][0] } };
+const AVALANCHE = ["eip155:43113", LOCAL_DEV_NETWORK];
 const MAX_PAYMENT_HEADER = 16 * 1024;
 const MAX_BODY_BYTES = 8 * 1024 * 1024;
 const FACILITATOR_TIMEOUT_MS = 30_000;
@@ -42,6 +52,8 @@ const RECEIPT_HEADER = "hub-channel-receipt";
 /** A payment the buyer sent to the chain itself, paying its gas (hub-direct): see direct payments in README. */
 const DIRECT_HEADER = "hub-direct-payment";
 const HEX32 = /^0x[0-9a-fA-F]{64}$/;
+/** Calls a hub-direct payment may be tried for until one is answered with 2xx; the last one uses it up. */
+const DIRECT_TRIES = 3;
 
 function utf8ToBase64(text) {
   const bytes = new TextEncoder().encode(text);
@@ -77,11 +89,56 @@ function snapshot(given) {
     ["fetch", "now", "store", "facilitatorHeaders", "prepaid", "monthly"],
   );
   const isObject = (v) => v !== null && typeof v === "object";
+  // Prices of an entry stay as given (string or bigint): assertConfig refuses numbers.
+  if (Array.isArray(given.assets)) c.assets = Object.freeze(given.assets.map((e) => (isObject(e) ? Object.freeze(take(e, ["id", "priceAtomic", "address", "tokenName", "tokenVersion"])) : e)));
+  else if (given.assets !== undefined) c.assets = given.assets;
   if (isObject(c.facilitatorHeaders)) c.facilitatorHeaders = Object.freeze({ ...c.facilitatorHeaders });
   if (isObject(c.prepaid)) c.prepaid = Object.freeze(take(c.prepaid, ["pricePerCallAtomic", "channelContract", "minDepositAtomic", "rpcUrl", "callTimeoutMs"], ["earlierContracts"], ["readChannel"]));
   if (isObject(c.monthly)) c.monthly = Object.freeze(take(c.monthly, ["priceAtomic", "quota", "subscriptionSecret"], ["acceptPrices"]));
   for (const n of Object.keys(c)) if (c[n] === undefined) delete c[n];
   return Object.freeze(c);
+}
+
+/**
+ * The assets this gate takes, from `assets` or (0.5.x) from asset and priceAtomic as USDC. Each is
+ * { id, address, decimals, method: "eip3009"|"native-pay", name?, version?, priceAtomic: string }, in the order given.
+ */
+function resolveAssets(c, bad) {
+  const known = KNOWN_ADDRESSES[c.network] ?? {};
+  const isObject = (v) => v !== null && typeof v === "object";
+  let entries;
+  if (c.assets !== undefined) {
+    if (!Array.isArray(c.assets) || c.assets.length < 1 || c.assets.length > ASSET_IDS.length) bad("assets must be a list of 1 to 4 entries");
+    if (c.priceAtomic !== undefined) bad("give assets or priceAtomic, not both");
+    entries = c.assets;
+  } else entries = [{ id: "usdc", priceAtomic: c.priceAtomic }];
+  const seen = new Set();
+  return entries.map((e, i) => {
+    if (!isObject(e)) bad(`assets[${i}] must be an object`);
+    if (!ASSET_IDS.includes(e.id)) bad(`assets[${i}].id must be one of ${ASSET_IDS.join(", ")}`);
+    if (seen.has(e.id)) bad(`asset ${e.id} is listed twice`);
+    seen.add(e.id);
+    if (c.assets !== undefined && typeof e.priceAtomic !== "string" && typeof e.priceAtomic !== "bigint") bad(`assets[${i}].priceAtomic must be a string or bigint (never a number)`);
+    if (!/^[1-9]\d{0,29}$/.test(String(e.priceAtomic))) bad(c.assets === undefined ? "priceAtomic must be a positive integer (atomic units)" : `assets[${i}].priceAtomic must be a positive integer (atomic units)`);
+    if (e.id === "avax") {
+      if (!AVALANCHE.includes(c.network)) bad("avax is taken only on Avalanche");
+      if (e.address !== undefined || e.tokenName !== undefined || e.tokenVersion !== undefined) bad("avax has no token address, name or version");
+      return { id: "avax", address: NATIVE, decimals: 18, method: "native-pay", priceAtomic: String(e.priceAtomic) };
+    }
+    const usdc = e.id === "usdc";
+    const six = usdc || e.id === "eurc"; // Circle FiatToken v2: 6 decimals, version "2"
+    const address = e.address ?? (usdc ? c.asset : undefined) ?? known[e.id];
+    if (!ADDRESS.test(String(address))) bad(`${e.id} needs a 0x address on this network`);
+    return {
+      id: e.id,
+      address: String(address).toLowerCase(),
+      decimals: six ? 6 : 18,
+      method: "eip3009",
+      name: e.tokenName ?? (usdc ? (c.tokenName ?? (c.network === "eip155:84532" ? "USDC" : "USD Coin")) : e.id === "eurc" ? (EURC[c.network]?.[1] ?? "Euro Coin") : "JPY Coin"), // Fuji USDC is "USD Coin", Base Sepolia is "USDC"
+      version: e.tokenVersion ?? (usdc ? (c.tokenVersion ?? "2") : six ? "2" : "1"),
+      priceAtomic: String(e.priceAtomic),
+    };
+  });
 }
 
 function assertConfig(c) {
@@ -97,11 +154,19 @@ function assertConfig(c) {
   if (c.gateId !== undefined && !(typeof c.gateId === "string" && c.gateId.length > 0 && c.gateId.length <= 200)) bad("gateId must be a text of 1 to 200 characters");
   if (c.requireGateBinding !== undefined && typeof c.requireGateBinding !== "boolean") bad("requireGateBinding must be true or false");
   if (!NETWORK.test(c.network) || !allowed.includes(c.network)) bad(`network must be one of ${allowed.join(", ")}`);
-  for (const k of ["asset", "payTo", "seller"]) if (!ADDRESS.test(String(c[k]))) bad(`${k} must be a 0x address`);
-  if (!/^[1-9]\d{0,29}$/.test(String(c.priceAtomic))) bad("priceAtomic must be a positive integer (atomic units)");
+  for (const k of c.assets === undefined ? ["asset", "payTo", "seller"] : ["payTo", "seller"]) if (!ADDRESS.test(String(c[k]))) bad(`${k} must be a 0x address`);
+  if (c.assets !== undefined && c.asset !== undefined && !ADDRESS.test(String(c.asset))) bad("asset must be a 0x address");
+  const assets = resolveAssets(c, bad);
   if (c.direct !== undefined && typeof c.direct !== "boolean") bad("direct must be true or false");
   const direct = c.direct === true;
   // With direct payments only, no facilitator is asked at all: the buyer sends the payment and pays its gas.
+  if (!assets.some((a) => a.id === "usdc")) {
+    // The facilitator (exact), prepaid channels and monthly plans take USDC only.
+    if (!direct) bad("without usdc in assets, direct payments are the only way to pay");
+    if (c.facilitatorUrl !== undefined) bad("facilitatorUrl (exact) takes usdc only: list usdc in assets");
+    if (c.prepaid !== undefined) bad("prepaid takes usdc only: list usdc in assets");
+    if (c.monthly !== undefined) bad("monthly takes usdc only: list usdc in assets");
+  }
   if (c.facilitatorUrl !== undefined || !direct) {
     let url;
     try {
@@ -173,9 +238,12 @@ export function createX402Gate(given) {
   const config = snapshot(given);
   assertConfig(config);
   const direct = config.direct === true; // off unless asked for
+  const assets = resolveAssets(config, (m) => {
+    throw new Error(`x402 gate config: ${m}`);
+  });
+  const usdc = assets.find((a) => a.id === "usdc");
   const doFetch = config.fetch ?? ((input, init) => globalThis.fetch(input, init)); // Workers: keep fetch bound
   const base = config.facilitatorUrl && config.facilitatorUrl.replace(/\/+$/, "");
-  const price = String(config.priceAtomic);
   const timeout = config.maxTimeoutSeconds ?? 300;
   let store = null;
   if (config.prepaid || config.monthly || direct) {
@@ -206,7 +274,9 @@ export function createX402Gate(given) {
   // for the block before every settlement, and when something is unclear.
   const namedRpc = config.settlementRpcUrl ?? (config.prepaid?.rpcUrl || undefined);
   const proofRpc = namedRpc ?? (config.monthly || direct ? PUBLIC_RPC[config.network] : undefined);
-  const proof = proofRpc ? createSettlementProof({ rpcUrl: proofRpc, chainId: Number(config.network.split(":")[1]), asset: config.asset, payTo: config.payTo, doFetch, depth: settledDepth(config.network) }) : null;
+  const chainId = Number(config.network.split(":")[1]);
+  const proofs = new Map(proofRpc ? assets.map((a) => [a.id, createSettlementProof({ rpcUrl: proofRpc, chainId, asset: a.address, payTo: config.payTo, doFetch, depth: settledDepth(config.network) })]) : []);
+  const proof = proofs.get("usdc") ?? null;
   /** hub-direct lookups: a few a minute on the public RPC, more on the seller's own; never most of them for one payer. */
   const directLimit = namedRpc ? 600 : 20;
   let directLooks = [];
@@ -227,41 +297,44 @@ export function createX402Gate(given) {
     looks = looks.filter((t) => now - t < 60_000);
     return looks.length < MAX_PUBLIC_LOOKS && looks.push(now) > 0;
   };
-  const thisGate = { chainId: Number(config.network.split(":")[1]), asset: config.asset.toLowerCase(), payTo: config.payTo.toLowerCase(), gateId: thisGateId };
+  /** What a payment in this asset is bound to. */
+  const gateOf = (a) => ({ chainId, asset: a.address, payTo: config.payTo.toLowerCase(), gateId: thisGateId });
+  const thisGate = usdc ? gateOf(usdc) : null; // the facilitator flows (exact, prepaid, monthly) are USDC only
   const upstreamTimeout = config.upstreamTimeoutMs ?? 300_000;
   const payments = createPayments(store ?? createMemoryStore(), upstreamTimeout);
   const now = config.now ?? (() => Math.floor(Date.now() / 1000));
   let channelPromise = null; // viem is only loaded when prepaid is configured
   const channels = () =>
     (channelPromise ??= import("./channel.mjs").then((m) =>
-      m.createChannelHandler({ network: config.network, asset: config.asset, seller: config.seller, prepaid: config.prepaid, store, doFetch }),
+      m.createChannelHandler({ network: config.network, asset: usdc.address, seller: config.seller, prepaid: config.prepaid, store, doFetch }),
     ));
 
   /** The requirements are built from config only; nothing the buyer sends can change them. */
   function requirements(request, monthly = false) {
-    const amount = monthly ? String(config.monthly.priceAtomic) : price;
+    const amount = monthly ? String(config.monthly.priceAtomic) : usdc.priceAtomic;
     const req = exactRequirements(request, amount);
     if (monthly) req.extra = { ...req.extra, plan: "monthly", periodDays: 30, quota: config.monthly.quota ?? null };
     return req;
   }
 
   /** hub-direct: the same EIP-3009 authorization, with this gate's bound nonce, sent to the chain by the buyer. */
-  function directEntry(request, monthly = false) {
-    const amount = monthly ? String(config.monthly.priceAtomic) : price;
-    const exact = exactRequirements(request, amount);
+  function directEntry(request, a, monthly = false) {
+    const amount = monthly ? String(config.monthly.priceAtomic) : a.priceAtomic;
     return {
       scheme: "hub-direct",
       network: config.network,
       amount,
-      asset: exact.asset,
-      payTo: exact.payTo,
-      resource: exact.resource,
+      asset: a.address,
+      payTo: config.payTo.toLowerCase(),
+      resource: config.resource ?? request.url,
       maxTimeoutSeconds: timeout,
       extra: {
-        name: exact.extra.name,
-        version: exact.extra.version,
-        seller: exact.extra.seller,
-        gateBinding: { v: 1, gateId: thisGate.gateId, required: true },
+        assetId: a.id,
+        method: a.method,
+        decimals: a.decimals,
+        ...(a.method === "eip3009" ? { name: a.name, version: a.version } : {}),
+        seller: config.seller.toLowerCase(),
+        gateBinding: { v: 1, gateId: thisGateId, required: true },
         minConfirmations: Number(settledDepth(config.network)) + 1,
         maxAgeSeconds: DIRECT_MAX_AGE_SECONDS,
         header: DIRECT_HEADER,
@@ -274,7 +347,7 @@ export function createX402Gate(given) {
     return {
       scheme: "hub-channel",
       network: config.network,
-      asset: config.asset.toLowerCase(),
+      asset: usdc.address,
       payTo: config.seller.toLowerCase(),
       amount: String(config.prepaid.pricePerCallAtomic),
       resource: config.resource ?? request.url,
@@ -294,15 +367,15 @@ export function createX402Gate(given) {
       // `amount` is what the Desktop buyer reads (x402 v2); `maxAmountRequired` is the v1 name.
       amount,
       maxAmountRequired: amount,
-      asset: config.asset.toLowerCase(),
+      asset: usdc.address,
       payTo: config.payTo.toLowerCase(),
       resource: config.resource ?? request.url,
       description: config.description ?? "",
       mimeType: config.mimeType ?? "application/json",
       maxTimeoutSeconds: timeout,
       extra: {
-        name: config.tokenName ?? (config.network === "eip155:84532" ? "USDC" : "USD Coin"), // EIP-712 domain name on chain: Fuji USDC is "USD Coin", Base Sepolia is "USDC"
-        version: config.tokenVersion ?? "2",
+        name: usdc.name,
+        version: usdc.version,
         seller: config.seller.toLowerCase(),
         gateBinding: { v: 1, gateId: thisGate.gateId, required: requireBinding }, // see gate-binding.mjs
       },
@@ -328,10 +401,10 @@ export function createX402Gate(given) {
 
   function quote(request, error, extra, payment) {
     const accepts = base ? [requirements(request)] : [];
-    if (direct) accepts.push(directEntry(request));
+    if (direct) for (const a of assets) accepts.push(directEntry(request, a));
     if (config.prepaid) accepts.push(channelEntry(request));
     if (config.monthly && base) accepts.push(requirements(request, true));
-    if (config.monthly && direct) accepts.push(directEntry(request, true));
+    if (config.monthly && direct) accepts.push(directEntry(request, usdc, true));
     const body = { x402Version: 2, accepts };
     if (error) body.error = error;
     if (extra) body.channel = extra;
@@ -463,13 +536,17 @@ export function createX402Gate(given) {
     const hex32 = (v) => typeof v === "string" && HEX32.test(v);
     if (!p || typeof p !== "object" || Array.isArray(p) || p.v !== 1 || !hex32(p.txHash) || !(typeof p.from === "string" && ADDRESS.test(p.from)) || !hex32(p.nonce) || !hex32(p.r)) return refused("payment_header_invalid");
     if (p.network !== config.network) return refused("payment_wrong_network");
-    if (p.plan !== undefined && !(p.plan === "monthly" && config.monthly)) return refused("payment_plan_unknown");
+    // 0.5.x buyers send no asset: it is USDC. nonce is the gate-bound nonce of an ERC-20, or the ref of a native pay().
+    if (p.asset !== undefined && typeof p.asset !== "string") return refused("payment_header_invalid");
+    const a = assets.find((x) => x.id === (p.asset ?? "usdc"));
+    if (!a) return refused("payment_asset_unknown");
+    if (p.plan !== undefined && !(p.plan === "monthly" && config.monthly && a.id === "usdc")) return refused("payment_plan_unknown");
     const nonce = p.nonce.toLowerCase();
-    if (boundNonce({ ...thisGate, r: p.r }) !== nonce) return refused("payment_for_another_gate");
+    if (boundNonce({ ...gateOf(a), r: p.r }) !== nonce) return refused("payment_for_another_gate");
+    const proof = proofs.get(a.id);
     if (!proof) return failed(503, "chain_unavailable", "unclear", { "retry-after": "10" });
-    const plan = p.plan === "monthly" ? "monthly" : "call";
     const from = p.from.toLowerCase();
-    const key = `payment:${[config.network, config.asset, from, nonce].join("|").toLowerCase()}`;
+    const key = `payment:${[config.network, a.address, from, nonce].join("|").toLowerCase()}`;
     const owner = await sha256Hex(JSON.stringify([key, "hub-direct", p.r.toLowerCase()]));
     const paidHeaders = (rec) => ({
       "hub-payment-status": "settled",
@@ -483,8 +560,12 @@ export function createX402Gate(given) {
       if (d.plan === "monthly") fields.token = await subs.issue({ buyer: d.from, payment: (await sha256Hex(key)).slice(0, 32), issuedAt: rec.issuedAt });
       return fields;
     }
-    /** One call to the API. Anything but a 2xx leaves the payment owed, for this or another call. */
+    /**
+     * One call to the API. Anything but a 2xx leaves the payment owed, for this or another call, up to DIRECT_TRIES calls: the last one
+     * uses it up whatever the answer, so that a payment cannot buy any number of non-2xx answers.
+     */
     async function deliver(rec) {
+      const tries = (Number(rec.tries) || 0) + 1;
       let r;
       try {
         r = await callUpstream(request, next);
@@ -492,7 +573,7 @@ export function createX402Gate(given) {
         r = {};
       }
       if (!r.bytes) {
-        await payments.owed(key, rec.id, {}).catch(() => {});
+        await (tries >= DIRECT_TRIES ? payments.settled(key, rec.id, { tries }) : payments.owed(key, rec.id, { tries })).catch(() => {});
         if (r.upstream && !r.tooLarge) {
           const headers = new Headers(r.upstream.headers);
           for (const [k, v] of Object.entries(paidHeaders(rec))) headers.set(k, v);
@@ -522,7 +603,7 @@ export function createX402Gate(given) {
         const status = ["settled", "owed", "delivering", "settling"].includes(rec.state) ? "settled" : "unclear";
         if (rec.owner !== owner || !rec.direct) return failed(409, "payment_already_used", status); // not this buyer, or paid through a facilitator
         if (rec.state === "settled") return failed(409, "already_served", "settled", paidHeaders(rec));
-        if (rec.direct.plan !== plan) return failed(409, "payment_for_another_plan", "settled");
+        if (p.plan === "monthly" && rec.direct.plan !== "monthly") return failed(409, "payment_for_another_plan", "settled");
         return await deliverOwed();
       }
     } catch {
@@ -531,17 +612,24 @@ export function createX402Gate(given) {
 
     // Every lookup costs this gate's RPC; a made-up header costs its sender nothing.
     if (!mayLookDirect(from)) return failed(503, "chain_busy", "unclear", { "retry-after": "20" });
-    const minAmount = plan === "monthly" ? String(config.monthly.priceAtomic) : price;
-    const found = await proof.direct({ txHash: p.txHash, from, nonce, minAmount, maxAgeSeconds: DIRECT_MAX_AGE_SECONDS, now: now() });
+    // Without a plan in the header, the amount paid decides it: exactly the monthly price buys the month.
+    const callPrice = BigInt(a.priceAtomic);
+    const monthlyPrice = config.monthly && a.id === "usdc" ? BigInt(config.monthly.priceAtomic) : null;
+    const minAmount = p.plan === "monthly" ? monthlyPrice : monthlyPrice !== null && monthlyPrice < callPrice ? monthlyPrice : callPrice;
+    const check = { txHash: p.txHash, from, minAmount, maxAgeSeconds: DIRECT_MAX_AGE_SECONDS, now: now() };
+    const found = a.method === "native-pay" ? await proof.nativeDirect({ ...check, ref: nonce }) : await proof.direct({ ...check, nonce });
     if (found.state === "pending") return json(402, { error: "payment_pending", ...outcome("unclear") }, { "hub-payment-status": "unclear", "retry-after": "3" });
     if (found.state === "unclear") return failed(503, "chain_unavailable", "unclear", { "retry-after": "10" });
     if (found.state === "reverted") {
       // Somebody else may have sent the same signed authorization first: then the buyer names that transaction.
-      const used = await proof.used({ from, nonce, validBefore: null });
+      const used = a.method === "native-pay" ? await proof.usedNative({ from, ref: nonce }) : await proof.used({ from, nonce, validBefore: null });
       return refused(used === "used" ? "payment_in_another_transaction" : "payment_reverted");
     }
     if (found.state === "too_old") return refused("payment_too_old");
     if (found.state !== "paid") return refused("payment_not_in_transaction");
+    const amount = BigInt(found.amount);
+    const plan = p.plan === "monthly" || (monthlyPrice !== null && monthlyPrice !== callPrice && amount === monthlyPrice) ? "monthly" : "call";
+    if (plan === "call" && amount < callPrice) return refused("payment_not_in_transaction");
 
     try {
       const claim = await payments.claim({ key, expiresAt: now() + DIRECT_MAX_AGE_SECONDS + 7200 }, owner, null, now(), { direct: { plan, from, transaction: found.transaction } });
@@ -615,7 +703,7 @@ export function createX402Gate(given) {
     // Both requirement sets come from config; the buyer's hint only picks one and the facilitator verifies against it.
     const isMonthly = config.monthly !== undefined && payload.accepted?.extra?.plan === "monthly";
     const reqs = requirements(request, isMonthly);
-    const payment = paymentId(config.network, config.asset, payload);
+    const payment = paymentId(config.network, usdc.address, payload);
     const owner = payment ? await ownerDigest(request, payment.key) : null;
     let asked = null;
     if (owner) {

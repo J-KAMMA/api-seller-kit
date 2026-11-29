@@ -90,14 +90,34 @@ With `direct: true` (off by default) the 402 quote offers a `hub-direct` entry, 
 3. sets `nonce = keccak256(abi.encode(keccak256("hub-gate-v1"), chainId, asset, payTo, gateId, r))`;
 4. signs EIP-3009 `TransferWithAuthorization(from, payTo, amount, validAfter, validBefore, nonce)` and sends `transferWithAuthorization` to the token from its own wallet (not `receiveWithAuthorization`, which only `payTo` may call);
 5. keeps `txHash`, `nonce`, `r` and the request durably before it sends;
-6. after `minConfirmations`, calls the API with `hub-direct-payment: base64(JSON {v:1, network, txHash, from, nonce, r})`, adding `plan: "monthly"` for the monthly entry;
-7. on `payment_pending`, `chain_busy`, `chain_unavailable` or another 5xx, repeats after `retry-after` with the same header. It never pays again, because `r` proves the buyer on every retry. Until one call has been answered with a 2xx, the payment pays for any call to this gate on the same plan, so a call the API refused (4xx) or failed does not use it up. After that, the header gets `already_served`, with the monthly token again;
+6. after `minConfirmations`, calls the API with `hub-direct-payment: base64(JSON {v:1, network, txHash, from, nonce, r})`, adding `plan: "monthly"` for the monthly entry (USDC only) and `asset` when the gate lists more than USDC;
+7. on `payment_pending`, `chain_busy`, `chain_unavailable` or another 5xx, repeats after `retry-after` with the same header. It never pays again, because `r` proves the buyer on every retry. Until one call has been answered with a 2xx, the payment pays for any call to this gate on the same plan, so a call the API refused (4xx) or failed does not use it up, for at most 3 calls. The third uses the payment up whatever its answer, so your API must not put anything of value in a non-2xx answer (no data in error bodies, no redirects to the content). After that, the header gets `already_served`, with the monthly token again. Without `plan` in the header, a payment of exactly the monthly price buys the month;
 8. on `payment_in_another_transaction` (somebody else sent its signed authorization first), sends the hash of that transaction instead;
 9. calls within `maxAgeSeconds` (3 days) of the block. Older transactions are refused, because the gate forgets served payments a little after that.
 
-After the buyer has paid, refusals are 422 and carry no `accepts` and no `payment-required`, so that no x402 client takes them for a price. Lookups are limited per gate and per payer: 20 a minute on the public RPC and 600 with `settlementRpcUrl`, since made-up headers cost their sender nothing. Name your own RPC for production.
+After the buyer has paid, refusals are 422 and carry no `accepts` and no `payment-required`, so that no x402 client takes them for a price. Lookups are limited per gate and per payer: 20 a minute on the public RPC and 600 with `settlementRpcUrl`, since made-up headers cost their sender nothing. Name your own RPC for production. The cap cannot tell made-up payers from real ones, so set `settlementRpcUrl` and put a rate limit per client in front of the gate. Keep the server clock on NTP: a transaction's age is measured against it. After a store failure the same call can reach your API twice, so make side effects idempotent.
 
 The gate reads the receipt from `settlementRpcUrl` (the public RPC of the testnet by default; name your own for production). It checks a successful transaction, `minConfirmations`, the block hash at that height, `AuthorizationUsed(from, nonce)` and the next log `Transfer(from, payTo, value >= amount)` from the token, and this gate's nonce for `r`. Then it records the payment like a settled x402 one.
+
+### Several assets: USDC, JPYC, EURC, AVAX (0.6.0, EURC 0.6.1)
+
+Instead of `asset` and `priceAtomic`, list what you accept, each with its own price in its own atomic units (strings or bigint, never numbers; 1 JPYC is `"1000000000000000000"`):
+
+```js
+assets: [
+  { id: "usdc", priceAtomic: "10000" },                  // 0.01 USDC, 6 decimals
+  { id: "jpyc", priceAtomic: "1500000000000000000", address: "0xYOUR_JPYC_TOKEN" }, // 1.5 JPYC, 18 decimals; name the token address
+  { id: "eurc", priceAtomic: "5000000" },                // 5 EURC, 6 decimals ("EUR Coin" on Fuji)
+  { id: "avax", priceAtomic: "2000000000000000" },       // 0.002 AVAX, 18 decimals
+],
+```
+
+There is no rate between the prices. The quote has one `hub-direct` entry per asset, with `extra.assetId`, `extra.method` and `extra.decimals`. The buyer sends the asset it chose as `asset` in the header (`"usdc"` by default). The kit knows the USDC and EURC addresses on Fuji and the EIP-712 domains (USDC "USD Coin" "2", EURC "EUR Coin" "2", JPYC "JPY Coin" "1"); JPYC needs its `address` in the entry. `payTo` must be your splitter of the factory that has these tokens.
+
+- `eip3009` (USDC, JPYC, EURC): as above. The nonce is bound with the asset's address.
+- `native-pay` (AVAX): `asset` is the zero address and `nonce` is `ref`, the same bound value computed with the zero address. The buyer calls `pay(ref, validBefore)` on `payTo` with the price as value, then sends the header with `asset: "avax"`. The gate reads `Paid(payer, ref, amount)` from the receipt: it must come from `payTo` itself, with `payer == from`, `ref` and `amount >= price`. A plain AVAX transfer to the splitter reverts.
+
+The facilitator (`exact`), prepaid and monthly stay USDC only: a gate without USDC in `assets` refuses `facilitatorUrl`, `prepaid` and `monthly`.
 
 ## Store
 

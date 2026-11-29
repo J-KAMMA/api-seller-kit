@@ -4,6 +4,8 @@
 // Void: the authorization has run out on chain and was never used. Everything else is unclear.
 const AUTHORIZATION_STATE = "0xe94a0102"; // authorizationState(address,bytes32)
 const AUTHORIZATION_USED = "0x98de503528ee59b575ef0c0a2576a82497bfc029a5685b209e9ec333479b10a5";
+const PAID = "0xadd42d10d9b529219d70ea941ce6ebf3380c3d7bbe8839d61f516670b40c9e3b"; // Paid(address indexed payer, bytes32 indexed ref, uint256 amount), AiEndpointSplitterV2
+const REF_USED = "0x57f451f0"; // refUsed(address,bytes32)
 const TRANSFER = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
 const TIMEOUT_MS = 10_000;
 /** On the way of every payment: short. */
@@ -63,6 +65,22 @@ export function createSettlementProof({ rpcUrl, chainId, asset, payTo, doFetch, 
     const b = await rpc("eth_getBlockByNumber", [hex(number), false], until);
     return { time: BigInt(b.timestamp) };
   }
+  /** The receipt of a payment transaction once it is final enough: { receipt } or a state of direct(). */
+  async function settledReceipt(txHash, maxAgeSeconds, now) {
+    const until = Date.now() + 2 * TIMEOUT_MS;
+    await ready(until);
+    const receipt = await rpc("eth_getTransactionReceipt", [txHash], until, true);
+    if (receipt === null) return { state: "pending" };
+    if (!same(receipt.transactionHash, txHash) || !Array.isArray(receipt.logs)) return { state: "unclear" };
+    if (receipt.status !== "0x1") return { state: "reverted" };
+    const at = BigInt(receipt.blockNumber);
+    const top = BigInt(await rpc("eth_blockNumber", [], until));
+    if (top < at + depth) return { state: "pending" };
+    const block = await rpc("eth_getBlockByNumber", [hex(at), false], until, true);
+    if (block === null || !same(block.hash, receipt.blockHash)) return { state: "pending" };
+    if (BigInt(block.timestamp) + BigInt(maxAgeSeconds) < BigInt(now)) return { state: "too_old" };
+    return { receipt };
+  }
   return {
     /**
      * The first block that can hold a settlement asked for after this call; null when the chain cannot be read now. Whatever was settled
@@ -91,18 +109,9 @@ export function createSettlementProof({ rpcUrl, chainId, asset, payTo, doFetch, 
      */
     async direct({ txHash, from, nonce, minAmount, maxAgeSeconds, now }) {
       try {
-        const until = Date.now() + 2 * TIMEOUT_MS;
-        await ready(until);
-        const receipt = await rpc("eth_getTransactionReceipt", [txHash], until, true);
-        if (receipt === null) return { state: "pending" };
-        if (!same(receipt.transactionHash, txHash) || !Array.isArray(receipt.logs)) return { state: "unclear" };
-        if (receipt.status !== "0x1") return { state: "reverted" };
-        const at = BigInt(receipt.blockNumber);
-        const top = BigInt(await rpc("eth_blockNumber", [], until));
-        if (top < at + depth) return { state: "pending" };
-        const block = await rpc("eth_getBlockByNumber", [hex(at), false], until, true);
-        if (block === null || !same(block.hash, receipt.blockHash)) return { state: "pending" };
-        if (BigInt(block.timestamp) + BigInt(maxAgeSeconds) < BigInt(now)) return { state: "too_old" };
+        const found = await settledReceipt(txHash, maxAgeSeconds, now);
+        if (found.state) return found;
+        const { receipt } = found;
         const i = receipt.logs.findIndex((l) => same(l.address, asset) && same(l.topics?.[0], AUTHORIZATION_USED) && same(l.topics?.[1], word(from)) && same(l.topics?.[2], nonce));
         const paid = i === -1 ? undefined : receipt.logs[i + 1];
         if (!paid || BigInt(paid.logIndex) !== BigInt(receipt.logs[i].logIndex) + 1n || !same(paid.address, asset) || !same(paid.topics?.[0], TRANSFER) || !same(paid.topics?.[1], word(from)) || !same(paid.topics?.[2], word(payTo))) return { state: "not_this_payment" };
@@ -110,6 +119,38 @@ export function createSettlementProof({ rpcUrl, chainId, asset, payTo, doFetch, 
         return { state: "paid", transaction: receipt.transactionHash, amount: BigInt(paid.data).toString() };
       } catch {
         return { state: "unclear" };
+      }
+    },
+
+    /**
+     * A native AVAX payment (hub-direct, method native-pay): the buyer called pay(ref, validBefore) on payTo, the splitter. Same states as direct().
+     * Paid: successful, deep enough, current, and holding Paid(payer = from, ref) emitted by payTo itself with amount >= minAmount. A Paid event of
+     * any other contract, another payer or another ref proves nothing. Never throws.
+     */
+    async nativeDirect({ txHash, from, ref, minAmount, maxAgeSeconds, now }) {
+      try {
+        const found = await settledReceipt(txHash, maxAgeSeconds, now);
+        if (found.state) return found;
+        const { receipt } = found;
+        const paid = receipt.logs.find((l) => same(l.address, payTo) && same(l.topics?.[0], PAID) && same(l.topics?.[1], word(from)) && same(l.topics?.[2], ref) && l.topics?.length === 3 && /^0x[0-9a-fA-F]{64}$/.test(String(l.data)));
+        if (!paid || BigInt(paid.data) < BigInt(minAmount)) return { state: "not_this_payment" };
+        return { state: "paid", transaction: receipt.transactionHash, amount: BigInt(paid.data).toString() };
+      } catch {
+        return { state: "unclear" };
+      }
+    },
+
+    /** Only whether the splitter marked (from, ref) as used: "used", "unused" or "unclear". Never throws. */
+    async usedNative({ from, ref }) {
+      try {
+        await ready();
+        const top = BigInt(await rpc("eth_blockNumber", []));
+        const head = top > depth ? top - depth : 0n;
+        const state = await rpc("eth_call", [{ to: payTo, data: REF_USED + word(from).slice(2) + ref.slice(2).toLowerCase() }, hex(head)]);
+        if (!/^0x[0-9a-fA-F]{64}$/.test(state)) return "unclear";
+        return BigInt(state) !== 0n ? "used" : "unused";
+      } catch {
+        return "unclear";
       }
     },
 

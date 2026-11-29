@@ -313,3 +313,34 @@ test("an x402 payment settled through a facilitator is remembered long enough th
   await payments.settled("payment:x", rec.id, { transaction: "0xtx" });
   assert.ok((await store.get("payment:x")).expiresAt > nowS() + 24 * 3600);
 });
+
+test("a payment is tried for at most 3 calls: the third uses it up whatever the API answered", async () => {
+  const chain = chainOf();
+  const gate = gateOf(chain);
+  const p = await paid(chain, gate);
+  let calls = 0;
+  const redirect = async () => (calls++, new Response(null, { status: 302, headers: { location: "https://api.example/secret" } }));
+  const answers = [];
+  for (let i = 0; i < 6; i++) answers.push((await told(await call(gate, p.header, { body: String(i), next: redirect })))[0]);
+  assert.deepEqual(answers, [302, 302, 302, 409, 409, 409]);
+  assert.equal(calls, 3);
+  assert.deepEqual(await told(await call(gate, p.header)), [409, "settled", "already_served"]);
+});
+
+test("monthly: without a plan in the header, exactly the monthly price buys the month; it is never held to the per-call plan", async () => {
+  const chain = chainOf();
+  const gate = gateOf(chain, { monthly: { priceAtomic: "50000", quota: 2, subscriptionSecret: "s".repeat(32) } });
+  const p = await paid(chain, gate, { amount: 50000n });
+  let failing = await call(gate, p.header, { next: async () => { throw new Error("down"); } });
+  assert.equal(failing.status, 502);
+  assert.ok(failing.headers.get("hub-subscription"), "the month is bought, also when the first call failed");
+  const asMonthly = Buffer.from(JSON.stringify({ ...JSON.parse(Buffer.from(p.header, "base64")), plan: "monthly" })).toString("base64");
+  const later = await call(gate, asMonthly);
+  assert.equal(later.status, 200);
+  assert.equal(later.headers.get("hub-subscription"), failing.headers.get("hub-subscription"));
+  // a per-call amount stays a call
+  const one = await paid(chain, gate);
+  const res = await call(gate, one.header);
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get("hub-subscription"), null);
+});
